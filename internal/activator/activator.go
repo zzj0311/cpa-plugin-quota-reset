@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"quota-activation/internal/config"
+	"quota-activation/internal/detector"
 	"quota-activation/internal/host"
 	"quota-activation/internal/session"
 	"quota-activation/internal/state"
@@ -76,7 +77,11 @@ func (a *Activator) Activate(ctx context.Context, request Request) (Result, erro
 	}
 
 	// 硬闸：manual/auto 共用。周期内已有 success 且未证明 remaining 恢复 → skip，禁止 HTTPDo/boost。
-	if skip, reason := shouldHardSkipActiveCycle(a.hardSkipStore(), normalized, a.now().UTC()); skip {
+	hardSkipStore := a.hardSkipStore()
+	if normalized.Window == detector.WindowFiveHour {
+		hardSkipStore = a.store
+	}
+	if skip, reason := shouldHardSkipActiveCycle(hardSkipStore, normalized, a.now().UTC()); skip {
 		return a.storeResult(ctx, applyHardSkip(result, reason))
 	}
 

@@ -3,6 +3,7 @@ package detector
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 type antigravityQuota struct {
@@ -31,6 +32,66 @@ type antigravityBucket struct {
 	ModelID   string `json:"modelId"`
 	Window    string `json:"window"`
 	ResetTime any    `json:"resetTime"`
+}
+
+// AntigravityFiveHourResetAt returns the 5h window reset for the model's group, if present.
+func AntigravityFiveHourResetAt(payload []byte, model string) (time.Time, bool) {
+	modelGroup, ok := InferModelGroup(model)
+	if !ok {
+		return time.Time{}, false
+	}
+	var quota antigravityQuota
+	if err := decodePayload(payload, &quota); err != nil {
+		return time.Time{}, false
+	}
+	if resetAt, found := antigravityFiveHourFromModels(quota.Models, modelGroup); found {
+		return resetAt, true
+	}
+	if resetAt, found := antigravityFiveHourFromBuckets(quota.Buckets, modelGroup); found {
+		return resetAt, true
+	}
+	for _, group := range quota.Groups {
+		if !belongsToModelGroup(group.DisplayName+" "+group.Description, modelGroup) {
+			continue
+		}
+		if resetAt, found := antigravityFiveHourFromBuckets(group.Buckets, modelGroup); found {
+			return resetAt, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func antigravityFiveHourFromModels(models map[string]antigravityModel, group ModelGroup) (time.Time, bool) {
+	for modelID, item := range models {
+		if !belongsToModelGroup(modelID+" "+item.ModelProvider, group) {
+			continue
+		}
+		windows := item.QuotaInfo.Windows
+		if len(windows) == 0 {
+			windows = []quotaWindow{{ResetTime: item.QuotaInfo.ResetTime}}
+		}
+		for _, window := range windows {
+			cycle, ok := antigravityWindow(window, group)
+			if ok && cycle.window == WindowFiveHour {
+				return cycle.resetAt, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+func antigravityFiveHourFromBuckets(buckets []antigravityBucket, group ModelGroup) (time.Time, bool) {
+	for _, bucket := range buckets {
+		if !belongsToModelGroup(bucket.ModelID, group) {
+			continue
+		}
+		window := quotaWindow{ResetTime: bucket.ResetTime, Name: bucket.Window}
+		cycle, ok := antigravityWindow(window, group)
+		if ok && cycle.window == WindowFiveHour {
+			return cycle.resetAt, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func parseAntigravity(payload []byte, model string) (parsedCycle, error) {

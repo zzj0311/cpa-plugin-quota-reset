@@ -17,7 +17,20 @@ func PreviousStateFromStore(store *state.Store, authID string, provider detector
 	if store == nil {
 		return detector.PreviousState{}
 	}
-	cycleKey, remaining, hasRemaining, ok := store.LatestSuccessCycle(authID, string(provider))
+	var (
+		cycleKey     string
+		remaining    int64
+		hasRemaining bool
+		ok           bool
+	)
+	if provider == detector.ProviderCodex {
+		record, found := store.UsableLatestSuccess(authID, string(provider))
+		if found {
+			cycleKey, remaining, hasRemaining, ok = record.CycleKey, record.Remaining, record.HasRemaining, true
+		}
+	} else {
+		cycleKey, remaining, hasRemaining, ok = store.LatestSuccessCycle(authID, string(provider))
+	}
 	if !ok {
 		return detector.PreviousState{}
 	}
@@ -36,7 +49,20 @@ func PreviousStateFromStoreForModelGroup(store *state.Store, authID string, prov
 	if store == nil {
 		return detector.PreviousState{}
 	}
-	cycleKey, remaining, hasRemaining, ok := store.LatestSuccessCycleForModelGroup(authID, string(provider), string(modelGroup))
+	var (
+		cycleKey     string
+		remaining    int64
+		hasRemaining bool
+		ok           bool
+	)
+	if provider == detector.ProviderCodex {
+		record, found := store.UsableLatestSuccessForModelGroup(authID, string(provider), string(modelGroup))
+		if found {
+			cycleKey, remaining, hasRemaining, ok = record.CycleKey, record.Remaining, record.HasRemaining, true
+		}
+	} else {
+		cycleKey, remaining, hasRemaining, ok = store.LatestSuccessCycleForModelGroup(authID, string(provider), string(modelGroup))
+	}
 	if !ok {
 		return detector.PreviousState{}
 	}
@@ -56,6 +82,16 @@ func PreviousStateFromStoreForModelGroup(store *state.Store, authID string, prov
 // 否则 StatusSkipped，不 HTTPDo。Codex 5h success 不参与硬闸。
 func shouldHardSkipActiveCycle(store *state.Store, request Request, now time.Time) (bool, string) {
 	if store == nil {
+		return false, ""
+	}
+	if request.Window == detector.WindowFiveHour {
+		record, ok := store.LatestFiveHourSuccess(request.AuthID, string(request.Provider))
+		if !ok || record.ResetAt.IsZero() || request.ResetAt.IsZero() {
+			return false, ""
+		}
+		if record.ResetAt.UTC().Equal(request.ResetAt.UTC()) {
+			return true, cycleAlreadyWokenMessage
+		}
 		return false, ""
 	}
 	record, ok := store.UsableLatestSuccessForModelGroup(request.AuthID, string(request.Provider), string(requestModelGroup(request)))

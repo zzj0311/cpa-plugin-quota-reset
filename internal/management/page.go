@@ -1108,6 +1108,16 @@ func (h *Handler) handlePage(w http.ResponseWriter) {
 	          statPill(textFor("statSkipped"), item.skipped || 0)
 	        );
 	        card.appendChild(stats);
+	        const summary = localizeRecordMessage(item && item.message);
+	        if (summary) {
+	          const note = document.createElement("div");
+	          note.className = "record-message";
+	          note.style.marginTop = "8px";
+	          note.style.fontSize = "12px";
+	          note.style.color = "#4b5563";
+	          note.textContent = summary;
+	          card.appendChild(note);
+	        }
 	        if (Array.isArray(item.providers) && item.providers.length > 0) {
 	          const title = document.createElement("div");
 	          title.style.fontSize = "12px";

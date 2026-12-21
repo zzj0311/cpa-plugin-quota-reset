@@ -1,6 +1,8 @@
 # quota-reset
 
-This is the cpaDash fork of [quota-activation](https://github.com/Cody292/quota-activation). It uses a live Codex quota probe and can clear CPA's local cooldown after recovery. Its plugin ID is `quota-reset`, so it does not replace the official plugin.
+This is the cpaDash fork of [quota-activation](https://github.com/Cody292/quota-activation). It uses a live Codex quota probe, pings once per recovered 5-hour window so the countdown starts immediately, and can clear CPA's local cooldown after recovery. Its plugin ID is `quota-reset`, so it does not replace the official plugin.
+
+Install and upgrade scripts on this dashboard host should talk to CPA through the local frpc listener at `http://127.0.0.1:18317`. The plugin's own `management_loopback_url` stays `http://127.0.0.1:8317/v0/management/reset-quota` inside the CPA process.
 
 ## Automatic releases
 

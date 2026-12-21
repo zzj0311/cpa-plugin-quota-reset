@@ -10,6 +10,7 @@ import (
 	"quota-activation/internal/config"
 	"quota-activation/internal/detector"
 	"quota-activation/internal/host"
+	"quota-activation/internal/livequota"
 	"quota-activation/internal/reconcile"
 	"quota-activation/internal/state"
 )
@@ -365,8 +366,10 @@ func (s autoScanSnapshot) activateCandidateDetail(ctx context.Context, candidate
 	lookup := []string{candidate.authIndex, candidate.authID}
 	localBlock := reconcile.RuntimeLocalBlock(ctx, s.host, lookup)
 
+	var probe livequota.CodexProbeResult
 	if s.config.RequireLiveQuotaForAuto && candidate.provider == detector.ProviderCodex {
-		probe, probeErr := reconcile.CodexGate(ctx, s.host, s.config, candidate.provider, lookup)
+		var probeErr error
+		probe, probeErr = reconcile.CodexGate(ctx, s.host, s.config, candidate.provider, lookup)
 		if probeErr != nil {
 			msg := localizeHistoryMessage("上游额度探测失败：" + probeErr.Error())
 			return autoScanDetail{outcome: autoScanOutcomeFailed, reason: msg, errMessage: msg, err: probeErr}
@@ -377,12 +380,17 @@ func (s autoScanSnapshot) activateCandidateDetail(ctx context.Context, candidate
 		}
 		// Recovered + local block: clear even if cycle hard-skip would prevent wake.
 		if localBlock {
-			if cleared, clearErr := reconcile.ClearIfNeeded(ctx, s.host, s.config, lookup, "", true, true, false); clearErr != nil {
+			cleared, clearErr := reconcile.ClearIfNeeded(ctx, s.host, s.config, lookup, "", true, true, false)
+			if clearErr != nil {
 				msg := localizeHistoryMessage("清除本地冷却失败：" + clearErr.Error())
 				return autoScanDetail{outcome: autoScanOutcomeFailed, reason: msg, errMessage: msg, err: clearErr}
-			} else if cleared {
-				// Continue — may still want a wake if detector says so; otherwise success via clear.
 			}
+			if cleared {
+				localBlock = false
+			}
+		}
+		if detail, woke := s.maybeWakeFiveHour(ctx, candidate, probe, lookup, localBlock, observedAt); woke {
+			return detail
 		}
 	}
 
@@ -396,9 +404,18 @@ func (s autoScanSnapshot) activateCandidateDetail(ctx context.Context, candidate
 		return autoScanDetail{outcome: autoScanOutcomeFailed, reason: msg, errMessage: msg, err: err}
 	}
 	if !decision.Activate {
+		if candidate.provider == detector.ProviderAntigravity {
+			if detail, woke := s.maybeWakeAntigravityFiveHour(ctx, candidate, lookup, localBlock, observedAt); woke {
+				return detail
+			}
+		}
 		if localBlock && candidate.provider == detector.ProviderCodex && s.config.RequireLiveQuotaForAuto {
-			// Probe already confirmed recovery above; attempt clear for skip path.
-			if _, clearErr := reconcile.ClearIfNeeded(ctx, s.host, s.config, lookup, "", true, true, false); clearErr == nil {
+			cleared, clearErr := reconcile.ClearIfNeeded(ctx, s.host, s.config, lookup, "", true, true, false)
+			if clearErr != nil {
+				msg := localizeHistoryMessage("清除本地冷却失败：" + clearErr.Error())
+				return autoScanDetail{outcome: autoScanOutcomeFailed, reason: msg, errMessage: msg, err: clearErr}
+			}
+			if cleared {
 				return autoScanDetail{outcome: autoScanOutcomeSucceeded, warning: "local_cooldown_cleared"}
 			}
 		}
@@ -407,11 +424,18 @@ func (s autoScanSnapshot) activateCandidateDetail(ctx context.Context, candidate
 	// 硬闸：同 auth+provider 已有 success 且 ResetAt 仍晚于 now，且非 remaining 恢复 → 强制 skip。
 	// 防止 synthetic 窗漂移导致 CycleKey 变化后反复唤醒。
 	if skip, reason := shouldHardSkipActiveCycle(s.store, candidate, decision, observedAt); skip {
+		if candidate.provider == detector.ProviderAntigravity {
+			if detail, woke := s.maybeWakeAntigravityFiveHour(ctx, candidate, lookup, localBlock, observedAt); woke {
+				return detail
+			}
+		}
 		if localBlock && candidate.provider == detector.ProviderCodex {
-			if cleared, clearErr := reconcile.ClearIfNeeded(ctx, s.host, s.config, lookup, "", true, true, false); clearErr != nil {
+			cleared, clearErr := reconcile.ClearIfNeeded(ctx, s.host, s.config, lookup, "", true, true, false)
+			if clearErr != nil {
 				msg := localizeHistoryMessage("清除本地冷却失败：" + clearErr.Error())
 				return autoScanDetail{outcome: autoScanOutcomeFailed, reason: msg, errMessage: msg, err: clearErr}
-			} else if cleared {
+			}
+			if cleared {
 				return autoScanDetail{outcome: autoScanOutcomeSucceeded, warning: "local_cooldown_cleared", reason: reason}
 			}
 		}
@@ -469,6 +493,89 @@ func (s autoScanSnapshot) activateCandidateDetail(ctx context.Context, candidate
 		}
 		if result.LastError != "" {
 			reason = result.LastError
+		}
+		return autoScanDetail{outcome: autoScanOutcomeSkipped, reason: reason}
+	}
+	msg := localizeHistoryMessage(result.LastError)
+	if msg == "" {
+		msg = "唤醒失败"
+	}
+	return autoScanDetail{outcome: autoScanOutcomeFailed, reason: msg, errMessage: msg}
+}
+
+func (s autoScanSnapshot) maybeWakeFiveHour(ctx context.Context, candidate autoCandidate, probe livequota.CodexProbeResult, lookup []string, localBlock bool, observedAt time.Time) (autoScanDetail, bool) {
+	lastReset := time.Time{}
+	if s.store != nil {
+		if record, ok := s.store.LatestFiveHourSuccess(candidate.authID, string(candidate.provider)); ok {
+			lastReset = record.ResetAt
+		}
+	}
+	if !livequota.NeedFiveHourPing(probe, lastReset) {
+		return autoScanDetail{}, false
+	}
+	return s.wakeFiveHour(ctx, candidate, probe.FiveHourResetAt, lookup, localBlock, observedAt), true
+}
+
+func (s autoScanSnapshot) maybeWakeAntigravityFiveHour(ctx context.Context, candidate autoCandidate, lookup []string, localBlock bool, observedAt time.Time) (autoScanDetail, bool) {
+	resetAt, ok := detector.AntigravityFiveHourResetAt(candidate.payload, candidate.model)
+	if !ok {
+		return autoScanDetail{}, false
+	}
+	if s.store != nil {
+		if record, found := s.store.LatestFiveHourSuccess(candidate.authID, string(candidate.provider)); found && record.ResetAt.UTC().Equal(resetAt.UTC()) {
+			return autoScanDetail{}, false
+		}
+	}
+	probe := livequota.CodexProbeResult{Recovered: true, FiveHourResetAt: resetAt}
+	return s.maybeWakeFiveHour(ctx, candidate, probe, lookup, localBlock, observedAt)
+}
+
+func (s autoScanSnapshot) wakeFiveHour(ctx context.Context, candidate autoCandidate, resetAt time.Time, lookup []string, localBlock bool, observedAt time.Time) autoScanDetail {
+	if s.shouldSkipActivateCooldown != nil && s.shouldSkipActivateCooldown(candidate.authID) {
+		reason := schedulerMissCooldownReason
+		if s.cooldownSkipReason != nil {
+			if r := s.cooldownSkipReason(candidate.authID); r != "" {
+				reason = r
+			}
+		}
+		return autoScanDetail{outcome: autoScanOutcomeSkipped, reason: reason}
+	}
+	cycleKey := detector.CycleKey(candidate.authID + ":" + string(candidate.provider) + ":" + string(detector.WindowFiveHour) + ":" + resetAt.UTC().Format(time.RFC3339))
+	if candidate.modelGroup != detector.ModelGroupNone {
+		cycleKey = detector.CycleKey(candidate.authID + ":" + string(candidate.provider) + "/" + string(candidate.modelGroup) + ":" + string(detector.WindowFiveHour) + ":" + resetAt.UTC().Format(time.RFC3339))
+	}
+	result, err := s.activator.Activate(ctx, activator.Request{
+		AuthID: candidate.authID, Provider: candidate.provider,
+		ModelGroup: candidate.modelGroup, Window: detector.WindowFiveHour,
+		CycleKey: cycleKey, Model: candidate.model, Disabled: candidate.disabled,
+		ObservedAt: observedAt, ResetAt: resetAt,
+	})
+	failText := result.LastError
+	if failText == "" && err != nil {
+		failText = err.Error()
+	}
+	s.maybeNoteCooldown(candidate.authID, failText)
+	if err != nil {
+		msg := localizeHistoryMessage(failText)
+		if msg == "" {
+			msg = localizeHistoryMessage(err.Error())
+		}
+		return autoScanDetail{outcome: autoScanOutcomeFailed, reason: msg, errMessage: msg, err: err}
+	}
+	if result.Status == activator.StatusSuccess && result.Success {
+		if _, clearErr := reconcile.ClearIfNeeded(ctx, s.host, s.config, lookup, "", true, localBlock, true); clearErr != nil {
+			return autoScanDetail{outcome: autoScanOutcomeSucceeded, warning: "local_cooldown_clear_failed:" + clearErr.Error()}
+		}
+		detail := autoScanDetail{outcome: autoScanOutcomeSucceeded, reason: "5小时额度已唤醒"}
+		if result.Warning != "" {
+			detail.warning = result.Warning
+		}
+		return detail
+	}
+	if result.Status == activator.StatusSkipped || result.Status == activator.StatusBusy {
+		reason := result.LastError
+		if reason == "" {
+			reason = string(result.Status)
 		}
 		return autoScanDetail{outcome: autoScanOutcomeSkipped, reason: reason}
 	}

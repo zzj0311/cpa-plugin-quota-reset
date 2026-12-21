@@ -23,3 +23,12 @@ func TestEmbeddedPageUsesDashboardSessionWithoutKeyPrompt(t *testing.T) {
 		t.Error("embedded requests must not unconditionally require a management key")
 	}
 }
+
+func TestRunHistoryRendersScanMessage(t *testing.T) {
+	w := httptest.NewRecorder()
+	(&Handler{}).handlePage(w)
+	body := w.Body.String()
+	if !strings.Contains(body, "item && item.message") {
+		t.Fatal("run history UI should render scan skip/fail message")
+	}
+}

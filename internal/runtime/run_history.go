@@ -21,33 +21,36 @@ const (
 )
 
 type scanSummaryInput struct {
-	Attempted   int
-	Succeeded   int
-	Failed      int
-	Skipped     int
-	SkipReasons map[string]int
-	FailReasons map[string]int
-	Providers   []RunHistoryProvider
-	Warning     string
+	Attempted      int
+	Succeeded      int
+	Failed         int
+	Skipped        int
+	SkipReasons    map[string]int
+	FailReasons    map[string]int
+	SuccessReasons map[string]int
+	Providers      []RunHistoryProvider
+	Warning        string
 }
 
 type scanSummaryAccumulator struct {
-	mu          sync.Mutex
-	attempted   int
-	succeeded   int
-	failed      int
-	skipped     int
-	skipReasons map[string]int
-	failReasons map[string]int
-	byProvider  map[string]*RunHistoryProvider
-	warning     string
+	mu             sync.Mutex
+	attempted      int
+	succeeded      int
+	failed         int
+	skipped        int
+	skipReasons    map[string]int
+	failReasons    map[string]int
+	successReasons map[string]int
+	byProvider     map[string]*RunHistoryProvider
+	warning        string
 }
 
 func newScanSummaryAccumulator() *scanSummaryAccumulator {
 	return &scanSummaryAccumulator{
-		skipReasons: make(map[string]int),
-		failReasons: make(map[string]int),
-		byProvider:  make(map[string]*RunHistoryProvider),
+		skipReasons:    make(map[string]int),
+		failReasons:    make(map[string]int),
+		successReasons: make(map[string]int),
+		byProvider:     make(map[string]*RunHistoryProvider),
 	}
 }
 
@@ -69,6 +72,10 @@ func (a *scanSummaryAccumulator) add(provider string, detail autoScanDetail) {
 	case autoScanOutcomeSucceeded:
 		a.succeeded++
 		p.Succeeded++
+		reason := strings.TrimSpace(detail.reason)
+		if reason != "" {
+			a.successReasons[reason]++
+		}
 	case autoScanOutcomeFailed:
 		a.failed++
 		p.Failed++
@@ -109,7 +116,7 @@ func (a *scanSummaryAccumulator) toInput() scanSummaryInput {
 	})
 	return scanSummaryInput{
 		Attempted: a.attempted, Succeeded: a.succeeded, Failed: a.failed, Skipped: a.skipped,
-		SkipReasons: a.skipReasons, FailReasons: a.failReasons, Providers: providers,
+		SkipReasons: a.skipReasons, FailReasons: a.failReasons, SuccessReasons: a.successReasons, Providers: providers,
 		Warning: a.warning,
 	}
 }
@@ -141,11 +148,21 @@ func buildScanSummaryHistoryEntry(in scanSummaryInput, at time.Time) RunHistoryE
 }
 
 func formatScanSummaryMessage(in scanSummaryInput) string {
-	warning := strings.TrimSpace(in.Warning)
-	if warning == "" || !isSaveStateWarningText(warning) {
-		return ""
+	parts := make([]string, 0, 4)
+	if success := formatTopReasons("成功", in.SuccessReasons, 3); success != "" {
+		parts = append(parts, success)
 	}
-	return warning
+	if skip := formatTopReasons("跳过", in.SkipReasons, 3); skip != "" {
+		parts = append(parts, skip)
+	}
+	if fail := formatTopReasons("失败", in.FailReasons, 3); fail != "" {
+		parts = append(parts, fail)
+	}
+	warning := strings.TrimSpace(in.Warning)
+	if warning != "" && isSaveStateWarningText(warning) {
+		parts = append(parts, warning)
+	}
+	return strings.Join(parts, "；")
 }
 
 func formatTopReasons(label string, reasons map[string]int, maxN int) string {

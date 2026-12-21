@@ -127,6 +127,38 @@ func (s *Store) UsableLatestSuccess(authID string, provider string) (Record, boo
 	return s.pickLatestSuccess(authID, provider, true)
 }
 
+// LatestFiveHourSuccess 返回同 auth+provider 最近一次 5h success，供 5h 倒计时去重。
+func (s *Store) LatestFiveHourSuccess(authID string, provider string) (Record, bool) {
+	if s == nil {
+		return Record{}, false
+	}
+	authID = Redact(strings.TrimSpace(authID))
+	provider = Redact(strings.TrimSpace(provider))
+	if authID == "" || provider == "" {
+		return Record{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var best Record
+	found := false
+	for _, record := range s.records {
+		if record.AuthID != authID || record.Provider != provider {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(record.LastResult), "success") {
+			continue
+		}
+		if !isFiveHourWindow(record.Window) || record.ResetAt.IsZero() {
+			continue
+		}
+		if !found || successNewer(record, best) {
+			best = record
+			found = true
+		}
+	}
+	return best, found
+}
+
 func isFiveHourWindow(window string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(window))
 	normalized = strings.ReplaceAll(normalized, " ", "")

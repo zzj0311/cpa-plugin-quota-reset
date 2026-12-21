@@ -13,7 +13,20 @@ func previousStateFromStoreForModelGroup(store *state.Store, authID string, prov
 	if store == nil {
 		return detector.PreviousState{}
 	}
-	cycleKey, remaining, hasRemaining, ok := store.LatestSuccessCycleForModelGroup(authID, string(provider), string(modelGroup))
+	var (
+		cycleKey     string
+		remaining    int64
+		hasRemaining bool
+		ok           bool
+	)
+	if provider == detector.ProviderCodex {
+		record, found := store.UsableLatestSuccessForModelGroup(authID, string(provider), string(modelGroup))
+		if found {
+			cycleKey, remaining, hasRemaining, ok = record.CycleKey, record.Remaining, record.HasRemaining, true
+		}
+	} else {
+		cycleKey, remaining, hasRemaining, ok = store.LatestSuccessCycleForModelGroup(authID, string(provider), string(modelGroup))
+	}
 	if !ok {
 		return detector.PreviousState{}
 	}
